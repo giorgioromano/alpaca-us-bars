@@ -1,0 +1,48 @@
+# Scarico a blocchi dei prezzi orari Alpaca -> dataset HF privato (scripts/alpaca_bars_hf.py).
+# Ogni blocco lavora al massimo ~5h20 e salva su HF ogni 15 minuti; il successivo riprende da state/done.csv.
+# Quando lo storico e' completo i blocchi finiscono in pochi secondi ("niente da fare").
+# Secrets: APCA_API_KEY_ID, APCA_API_SECRET_KEY, HF_TOKEN.  Variabile: HF_DATASET (es. utente/alpaca-us-bars).
+name: alpaca-bars
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # ogni 6 ore (UTC)
+  workflow_dispatch:
+    inputs:
+      max_minutes:
+        description: "minuti di scarico in questo blocco"
+        default: "320"
+      limit:
+        description: "massimo coppie (0 = tutte)"
+        default: "0"
+
+concurrency:
+  group: alpaca-bars       # mai due blocchi insieme: condividono il limite di 200 richieste/min
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "pandas>=2.2" "pyarrow>=15" requests "huggingface_hub>=0.25"
+      - name: scarico
+        env:
+          APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
+          APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python scripts/alpaca_bars_hf.py run --repo "${{ vars.HF_DATASET }}" \
+            --max-minutes "${{ inputs.max_minutes || '320' }}" --limit "${{ inputs.limit || '0' }}"
+      - name: stato
+        if: always()
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python scripts/alpaca_bars_hf.py status --repo "${{ vars.HF_DATASET }}"
