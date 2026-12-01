@@ -345,6 +345,10 @@ def cmd_run(args, store):
             if time.time() - last_commit > args.commit_minutes * 60:
                 flush()
     flush(final=True)
+    # per il workflow: rilanciarsi solo se ci si e' fermati per il tempo (non se restano solo coppie in errore)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+            fh.write(f"more={'true' if stop else 'false'}\n")
     el = (time.time() - t0) / 60
     log(f"fine blocco: {n_ok} coppie scaricate, {n_pages} richieste in {el:.1f} min "
         f"({n_pages / max(el, 1e-9):.0f}/min)")
