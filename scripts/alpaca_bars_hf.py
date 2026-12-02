@@ -11,9 +11,11 @@ Decisioni (2026-11-30, PROGRESS.md):
   - timestamp in UTC = INIZIO della barra; colonna ts_et (America/New_York) aggiunta per comodita'.
 
 Struttura del dataset (repo HF di tipo dataset, deve essere privato: i dati Alpaca sono per uso personale):
-  meta/pairs.csv           coppie da scaricare: cik, symbol, asof, valid_from, valid_to (da universe_alpaca.csv)
+  meta/pairs.csv           coppie da scaricare: cik, symbol, asof, valid_from, valid_to e gruppo (da pairs_v2.csv)
   bars_1h/{cik}_{symbol}.parquet   barre orarie di una coppia
   adj_1d/{cik}_{symbol}.parquet    fattore di rettifica giornaliero della coppia
+  meta/backup/             copie di pairs.csv e done.csv prima di ogni aggiornamento
+  meta/pairs_removed.csv   coppie uscite dall'elenco (file di prezzi orfani: sono di un'altra societa')
   state/done.csv           coppie finite (anche quelle vuote) con numero di barre e pagine: chi c'e' non si riscarica
 
 Comandi:
@@ -37,7 +39,7 @@ import pandas as pd
 import requests
 
 ROOT = Path(__file__).resolve().parent.parent
-UNIVERSE = ROOT / "data/universe/universe_alpaca.csv"
+PAIRS_SRC = ROOT / "data/universe/pairs_v2.csv"
 URL = "https://data.alpaca.markets/v2/stocks/{sym}/bars"
 PAIR_COLS = ["cik", "symbol", "asof", "valid_from", "valid_to"]
 DONE_COLS = PAIR_COLS + ["status", "n_bars", "n_pages", "first_ts", "last_ts", "n_adj_days", "n_adj_changes",
@@ -241,21 +243,59 @@ def csv_bytes(df):
 # ---------------------------------------------------------------- comandi
 
 def cmd_prepare(args, store):
-    u = pd.read_csv(args.universe, dtype=str)
-    log(f"universo {args.universe.name}: {len(u)} righe anno-azienda, {u.cik.nunique()} CIK")
-    pairs = u[PAIR_COLS].drop_duplicates().sort_values(["cik", "symbol"]).reset_index(drop=True)
-    log(f"coppie uniche ({', '.join(PAIR_COLS)}): {len(pairs)}")
-    dup = pairs[pairs.duplicated(["cik", "symbol"], keep=False)]
-    if len(dup):
-        print(dup.to_string())
-        sys.exit("STOP: stessa coppia (cik, symbol) con asof o finestre diverse: il nome file non sarebbe unico.")
-    days = (pd.to_datetime(pairs.valid_to) - pd.to_datetime(pairs.valid_from)).dt.days
-    log(f"giorni di calendario per coppia: mediana {days.median():.0f}, totale {days.sum():,}; "
-        f"stima pagine orarie ~{(days * 252 / 365 * 16 / 250).clip(lower=1).sum():,.0f}")
-    print(pairs.head(5).to_string())
-    store.ensure_private(create=True)
-    store.put({"meta/pairs.csv": csv_bytes(pairs)}, f"pairs: {len(pairs)} coppie")
-    log("meta/pairs.csv caricato")
+    """Aggiorna meta/pairs.csv SENZA perdere niente: backup del vecchio, coppie vecchie identiche, nuove in aggiunta.
+    Una coppia attiva puo' uscire solo se elencata in --removed (cik, symbol): finisce in meta/pairs_removed.csv."""
+    u = pd.read_csv(args.pairs_src, dtype=str)
+    cols = PAIR_COLS + (["gruppo"] if "gruppo" in u else [])
+    pairs = u[cols].drop_duplicates(PAIR_COLS).reset_index(drop=True)
+    log(f"{args.pairs_src.name}: {len(pairs)} coppie, {pairs.cik.nunique()} CIK")
+    if "gruppo" in pairs:
+        log(f"per gruppo: {pairs.gruppo.value_counts().to_dict()}")
+    if pairs[PAIR_COLS].isna().any().any():
+        sys.exit("STOP: coppie con campi vuoti")
+    if pairs.duplicated(["cik", "symbol"]).any():
+        print(pairs[pairs.duplicated(["cik", "symbol"], keep=False)].to_string())
+        sys.exit("STOP: stessa coppia (cik, symbol) due volte: il nome file non sarebbe unico.")
+    store.ensure_private(create=not args.dry_run)
+    old, done = store.read_csv("meta/pairs.csv"), store.read_csv("state/done.csv")
+    files = {}
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    if old is not None:
+        full = lambda d: set(map(tuple, d[PAIR_COLS].values))
+        gone, added = full(old) - full(pairs), full(pairs) - full(old)
+        log(f"elenco attuale: {len(old)} coppie; invariate {len(full(old) & full(pairs))}, nuove {len(added)}, "
+            f"uscite {len(gone)}")
+        allowed = set()
+        if args.removed:
+            allowed = set(map(tuple, pd.read_csv(args.removed, dtype=str)[["cik", "symbol"]].values))
+        bad = [g for g in gone if g[:2] not in allowed]
+        if bad:
+            print(*bad[:20], sep=chr(10))
+            sys.exit(f"STOP: {len(bad)} coppie esistenti sparirebbero o cambierebbero (asof o finestra).")
+        oldfiles = {(c, y) for c, y, *_ in full(old)}
+        clash = [a for a in added if a[:2] in oldfiles]
+        if clash:
+            print(*clash[:20], sep=chr(10))
+            sys.exit("STOP: coppie nuove con lo stesso nome file di una gia' scaricata: la sovrascriverebbero.")
+        files[f"meta/backup/pairs_{stamp}.csv"] = csv_bytes(old)
+        if done is not None:
+            files[f"meta/backup/done_{stamp}.csv"] = csv_bytes(done)
+        if gone:
+            g = pd.DataFrame(sorted(gone), columns=PAIR_COLS).assign(removed_at=stamp)
+            prev = store.read_csv("meta/pairs_removed.csv")
+            files["meta/pairs_removed.csv"] = csv_bytes(pd.concat([prev, g]) if prev is not None else g)
+    ok = done[~done.status.str.startswith("error")] if done is not None else pd.DataFrame(columns=DONE_COLS)
+    todo = pairs[~key(pairs).isin(set(key(ok)))]
+    days = (pd.to_datetime(todo.valid_to) - pd.to_datetime(todo.valid_from)).dt.days
+    log(f"da scaricare con lo stato attuale: {len(todo)} coppie, {days.sum():,} giorni di calendario")
+    files["meta/pairs.csv"] = csv_bytes(pairs)
+    for p, b in files.items():
+        log(f"   {'(prova) ' if args.dry_run else ''}{p}  {len(b) / 1e3:.0f} KB")
+    if args.dry_run:
+        log("--dry-run: niente caricato")
+        return
+    store.put(files, f"pairs: {len(pairs)} coppie")
+    log("meta/pairs.csv caricato, con il backup del precedente")
 
 
 def load_state(store, pairs_csv):
@@ -273,6 +313,8 @@ def load_state(store, pairs_csv):
 def cmd_status(args, store):
     pairs, done, todo = load_state(store, args.pairs_csv)
     log(f"coppie {len(pairs)}, finite {len(pairs) - len(todo)}, da fare {len(todo)}")
+    if "gruppo" in pairs:
+        log(f"da fare per gruppo: {todo.gruppo.value_counts().to_dict()}")
     if len(done):
         print(done.status.str.split(":").str[0].value_counts().to_string())
         n = pd.to_numeric(done.n_bars, errors="coerce")
@@ -359,7 +401,9 @@ def main():
     ap.add_argument("cmd", choices=["prepare", "run", "status"])
     ap.add_argument("--repo", help="dataset HF, es. utente/alpaca-us-bars (privato)")
     ap.add_argument("--local", help="cartella locale al posto di HF (prove)")
-    ap.add_argument("--universe", type=Path, default=UNIVERSE)
+    ap.add_argument("--pairs-src", type=Path, default=PAIRS_SRC, help="prepare: elenco completo delle coppie")
+    ap.add_argument("--removed", type=Path, help="prepare: CSV (cik, symbol) delle coppie che possono uscire")
+    ap.add_argument("--dry-run", action="store_true", help="prepare: mostra cosa farebbe, senza caricare")
     ap.add_argument("--pairs-csv", help="usa questo elenco di coppie invece di meta/pairs.csv (prove)")
     ap.add_argument("--limit", type=int, default=0, help="massimo coppie in questo blocco")
     ap.add_argument("--workers", type=int, default=4)
