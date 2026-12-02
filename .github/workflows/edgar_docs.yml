@@ -1,0 +1,68 @@
+# Documenti EDGAR dell'universo -> ritaglio v3 -> dataset HF privato (scripts/edgar_docs_hf.py, guida docs/EDGAR_DOCS_HF.md).
+#   cmd = list  : fase 1, elenco dei 10-K e degli 8-K Item 1.01 dal 2018 (meta/docs.csv + meta/docs_report.txt)
+#   cmd = fetch : fase 7, scarico + ritaglio a blocchi di ~5h20; salva su HF ogni 15 minuti e si rilancia da solo
+#                 finche' restano documenti (riprende da state/done.csv)
+# Secrets: HF_TOKEN_EDGAR (scrittura sul dataset), SEC_USER_AGENT ("Nome Cognome email").  Variabile: HF_EDGAR_DATASET.
+name: edgar-docs
+
+on:
+  workflow_dispatch:
+    inputs:
+      cmd:
+        description: "list = elenco documenti; fetch = scarico e ritaglio"
+        type: choice
+        options: [list, fetch]
+        default: fetch
+      max_minutes:
+        description: "fetch: minuti di lavoro in questo blocco"
+        default: "320"
+      limit:
+        description: "fetch: massimo documenti (0 = tutti)"
+        default: "0"
+
+concurrency:
+  group: edgar-docs        # mai due blocchi insieme: condividono il limite SEC di 10 richieste/s per IP
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write           # per rilanciare il workflow a fine blocco
+
+env:
+  HF_HUB_DISABLE_PROGRESS_BARS: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  edgar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "pandas>=2.2" requests "huggingface_hub>=0.25"
+      - name: lavoro
+        id: lavoro
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_EDGAR }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: |
+          if [ -z "$SEC_USER_AGENT" ]; then echo "manca il secret SEC_USER_AGENT"; exit 1; fi
+          if [ "${{ inputs.cmd || 'fetch' }}" = "list" ]; then
+            python scripts/edgar_docs_hf.py list --repo "${{ vars.HF_EDGAR_DATASET }}"
+          else
+            python scripts/edgar_docs_hf.py fetch --repo "${{ vars.HF_EDGAR_DATASET }}" \
+              --max-minutes "${{ inputs.max_minutes || '320' }}" --limit "${{ inputs.limit || '0' }}"
+          fi
+      - name: stato
+        if: always() && (inputs.cmd || 'fetch') == 'fetch'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_EDGAR }}
+        run: python scripts/edgar_docs_hf.py status --repo "${{ vars.HF_EDGAR_DATASET }}"
+      # rilancio solo se il blocco si e' fermato per il tempo e restano documenti (non per i soli errori)
+      - name: rilancio
+        if: steps.lavoro.outputs.more == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run edgar_docs.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" -f cmd=fetch
