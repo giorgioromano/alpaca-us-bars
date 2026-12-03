@@ -273,13 +273,19 @@ def cmd_prepare(args, store):
             print(*bad[:20], sep=chr(10))
             sys.exit(f"STOP: {len(bad)} coppie esistenti sparirebbero o cambierebbero (asof o finestra).")
         oldfiles = {(c, y) for c, y, *_ in full(old)}
-        clash = [a for a in added if a[:2] in oldfiles]
+        redo = [a for a in added if a[:2] in oldfiles and a[:2] in allowed]  # finestra corretta: il file si rifa'
+        clash = [a for a in added if a[:2] in oldfiles and a[:2] not in allowed]
         if clash:
             print(*clash[:20], sep=chr(10))
             sys.exit("STOP: coppie nuove con lo stesso nome file di una gia' scaricata: la sovrascriverebbero.")
         files[f"meta/backup/pairs_{stamp}.csv"] = csv_bytes(old)
         if done is not None:
             files[f"meta/backup/done_{stamp}.csv"] = csv_bytes(done)
+        if redo:
+            log(f"da riscaricare perche' la finestra e' cambiata: {redo}")
+            if done is not None:
+                done = done[[t not in {a[:2] for a in redo} for t in zip(done.cik, done.symbol)]]
+                files["state/done.csv"] = csv_bytes(done)
         if gone:
             g = pd.DataFrame(sorted(gone), columns=PAIR_COLS).assign(removed_at=stamp)
             prev = store.read_csv("meta/pairs_removed.csv")
